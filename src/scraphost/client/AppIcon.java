@@ -13,6 +13,7 @@ import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -20,13 +21,24 @@ import javax.imageio.ImageIO;
 import scraphost.common.AtomicFiles;
 
 /**
- * Renders the ScrapHost application icon at multiple DPI sizes for Swing windows,
- * the OS System Tray, and Windows .ico packaging.
+ * Loads the bundled ScrapHost brutalist silver-and-rust duck icon and scales it cleanly
+ * at multiple DPI sizes for Swing windows, the OS System Tray, and Windows .ico packaging.
  */
 public final class AppIcon {
   private static final int[] SIZES = {16, 32, 48, 64, 256};
+  private static final BufferedImage MASTER_ICON = loadBundledMasterIcon();
 
   private AppIcon() {}
+
+  private static BufferedImage loadBundledMasterIcon() {
+    try (InputStream in = AppIcon.class.getResourceAsStream("/scraphost-icon-256.png")) {
+      if (in != null) {
+        return ImageIO.read(in);
+      }
+    } catch (IOException ignored) {
+    }
+    return null;
+  }
 
   public static List<Image> windowIcons() {
     List<Image> list = new ArrayList<>(SIZES.length);
@@ -37,45 +49,54 @@ public final class AppIcon {
   }
 
   public static BufferedImage render(int size) {
+    if (MASTER_ICON != null) {
+      if (MASTER_ICON.getWidth() == size && MASTER_ICON.getHeight() == size) {
+        return MASTER_ICON;
+      }
+      BufferedImage scaled = new BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB);
+      Graphics2D g = scaled.createGraphics();
+      try {
+        g.setRenderingHint(
+            RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+        g.setRenderingHint(
+            RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+        g.setRenderingHint(
+            RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g.drawImage(MASTER_ICON, 0, 0, size, size, null);
+      } finally {
+        g.dispose();
+      }
+      return scaled;
+    }
+    return renderFallbackBadge(size);
+  }
+
+  private static BufferedImage renderFallbackBadge(int size) {
     BufferedImage img = new BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB);
     Graphics2D g = img.createGraphics();
     try {
       g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
       g.setRenderingHint(
           RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
-
       float pad = Math.max(1f, size * 0.06f);
       float box = size - pad * 2f;
       float arc = size * 0.24f;
-
-      // Rich forest-emerald to teal badge background
       g.setPaint(
           new GradientPaint(
               0, pad, new Color(22, 121, 75),
               size, size - pad, new Color(13, 71, 86)));
       g.fill(new RoundRectangle2D.Float(pad, pad, box, box, arc, arc));
-
-      // Crisp inner border
       g.setColor(new Color(255, 255, 255, 55));
       g.setStroke(new BasicStroke(Math.max(1f, size * 0.035f)));
       g.draw(new RoundRectangle2D.Float(pad, pad, box, box, arc, arc));
-
-      // Stylized "S" + status LED dot representing a home server box
       g.setColor(Color.WHITE);
       int fontSize = Math.max(10, Math.round(size * 0.58f));
       g.setFont(new Font(Font.SANS_SERIF, Font.BOLD, fontSize));
       FontMetrics fm = g.getFontMetrics();
       String glyph = "S";
-      int tx = (size - fm.stringWidth(glyph)) / 2 - Math.max(0, Math.round(size * 0.03f));
+      int tx = (size - fm.stringWidth(glyph)) / 2;
       int ty = (size - fm.getHeight()) / 2 + fm.getAscent();
       g.drawString(glyph, tx, ty);
-
-      // Bright green "online" beacon dot in top-right corner
-      int dot = Math.max(3, Math.round(size * 0.16f));
-      int dx = Math.round(size - pad - dot * 1.45f);
-      int dy = Math.round(pad + dot * 0.45f);
-      g.setColor(new Color(134, 239, 172));
-      g.fillOval(dx, dy, dot, dot);
     } finally {
       g.dispose();
     }
@@ -97,7 +118,6 @@ public final class AppIcon {
 
     ByteArrayOutputStream ico = new ByteArrayOutputStream();
     DataOutputStream out = new DataOutputStream(ico);
-    // ICONDIR header (little-endian): reserved=0, type=1 (ICO), count=N
     writeShortLE(out, 0);
     writeShortLE(out, 1);
     writeShortLE(out, icoSizes.length);
@@ -106,12 +126,12 @@ public final class AppIcon {
     for (int i = 0; i < icoSizes.length; i++) {
       int sz = icoSizes[i];
       byte[] frame = pngFrames.get(i);
-      out.writeByte(sz == 256 ? 0 : sz); // width (0 means 256)
-      out.writeByte(sz == 256 ? 0 : sz); // height (0 means 256)
-      out.writeByte(0); // palette colors
-      out.writeByte(0); // reserved
-      writeShortLE(out, 1); // color planes
-      writeShortLE(out, 32); // bits per pixel
+      out.writeByte(sz == 256 ? 0 : sz);
+      out.writeByte(sz == 256 ? 0 : sz);
+      out.writeByte(0);
+      out.writeByte(0);
+      writeShortLE(out, 1);
+      writeShortLE(out, 32);
       writeIntLE(out, frame.length);
       writeIntLE(out, offset);
       offset += frame.length;

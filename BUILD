@@ -42,6 +42,8 @@ java_library(
 java_library(
     name = "scraphost_client",
     srcs = glob(["src/scraphost/client/*.java"]),
+    resource_strip_prefix = "resources",
+    resources = ["resources/scraphost-icon-256.png"],
     deps = [
         ":scraphost_common",
         "@maven//:com_formdev_flatlaf",
