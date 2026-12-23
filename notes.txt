@@ -1,0 +1,181 @@
+# ScrapHost — Project Notes
+
+## Vision & Philosophy
+* **Goal:** Turn every "crappy creative" into their own publisher without platform middlemen.
+* **Primary Real-World Persona:** The one "technical friend" (with decent residential fiber and an old workstation, Mac, or Raspberry Pi) hosting a box for themselves and 4–5 creative friends—while still being simple enough for solo self-hosters.
+* **IPv6-First, Pragmatic Dual-Stack:** Built natively for end-to-end IPv6 (`[::]:443`), while opportunistically supporting IPv4 (including automatic IPv4 UPnP / NAT-PMP / PCP port mapping) whenever it works. Don't let IPv6 evangelism get in the way of a site working right out of the box—or being reachable by visitors stuck on IPv4-only coffee-shop Wi-Fi.
+* **"USB-Stick Identity" (Single Directory):** No OS keychains, no external databases. All host config, site keys, TLS certs, and site files live inside one user-chosen folder. Backup = copy folder; migrate = move folder; nuke = delete folder.
+* **Honest Uptime:** A desktop/workstation rebooting for OS updates is fine ("99.5% uptime staffed by one human who notices when it breaks").
+
+---
+
+## Locked Tech Stack
+* **Language & Build:** Java (21+) built with **Bazel**.
+* **Why Java Won (over Go):**
+  * **Native Desktop UI:** Cross-platform native GUI (Swing + FlatLaf + `SystemTray`) out of the box with zero C/`cgo` cross-compilation headaches—while still able to run headless on a Linux server or Raspberry Pi.
+  * **Packaging:** Native OS bundles via `jpackage` (`.exe`/`.msi` on Windows, `.app`/`.dmg` on macOS, `.deb`/tarball on Linux), giving users a zero-JRE install and clean app-specific OS firewall rules.
+  * **TLS & ACME:** Pure-Java dynamic SNI (`X509ExtendedKeyManager` / `SSLContext`), pure-Java Let's Encrypt client (`acme4j`), and virtual threads / embedded HTTP server supporting HTTP/2 and `Range` streaming.
+
+---
+
+## Workspace & Multi-Site Architecture
+* **Multi-site out of the box:** One listening socket on `[::]:443` routes incoming HTTPS traffic by **TLS SNI** to the matching site certificate and content directory.
+* **Directory Structure:**
+  ```text
+  <workspace-root>/
+    host-config.json              # Global host settings, selected IPv6 interface/address
+    sites/
+      alice.<default-domain>/
+        site.json                 # Broker auth key, site user credentials, optional disk quota
+        certs/                    # Per-site Let's Encrypt cert chain & private key
+        content/                  # <-- Actual web root!
+      bob-custom-domain.com/
+        site.json
+        certs/
+        content/
+  ```
+* **Filesystem Is the Single Source of Truth:**
+  * **No database tracking files.** Local file drops and remote web uploads both operate directly on `sites/<domain>/content/` so they can never drift out of sync.
+  * File writes/uploads stream to temporary files first and atomically move into place on completion so partial files are never served.
+* **Per-Site Certs (Small Blast Radius):** Every site/subdomain gets its own Let's Encrypt certificate rather than sharing a global wildcard private key across boxes.
+* **Custom Domains:** Supported alongside provided subdomains (user points `AAAA` record at the host's IPv6; box validates via HTTP-01 or TLS-ALPN-01).
+
+---
+
+## Publishing & Serving Experience
+* **Client Startup & Onboarding UI Flow:**
+  1. **Automatic Network & Port Check on Startup:**
+     * Binds `[::]:443` (with an ephemeral self-signed cert if no sites exist yet), hits `v6.scraphost.1209k.com/whoami` and `v4.scraphost.1209k.com/whoami` ("What is my IP" + ISP/ASN lookup), attempts UPnP / NAT-PMP / PCP port opening, and triggers the server's live Port Test.
+  2. **Happy Path (IPv6 and/or IPv4 Port 443 Reachable):**
+     * Shows a **big green checkmark**: *"We were able to open an IPv6 port with IP `[...]` (and/or IPv4 `...`) and it works!"*
+     * Proceeds directly to workspace directory selection (first run) and **Subdomain / Site Management**.
+  3. **Blocked Path (Local Fingerprinting + `gethelp` Guided Fix):**
+     * Gathers strictly **non-PII** diagnostic traits:
+       * Client OS (e.g., Windows 11, macOS, Ubuntu Linux)
+       * Router brand/model fingerprint (via UPnP SSDP device description XML, mDNS, gateway HTTP `<title>`/headers, or gateway MAC OUI vendor prefix)
+       * IPv4 status (`public`, `nat`, `cgnat` via comparing UPnP WAN IP vs `v4.` public IP / `100.64.0.0/10`, or `none`)
+       * IPv6 status (`public` + failure mode like `icmp_admin_prohibited` / `timeout`, or `none`)
+       * ISP guess (from ASN lookup on the `whoami` call)
+     * Displays what it detected (*"You seem to be using a Zyxel Router on Rogers Communications"*) and calls `gethelp` on `scraphost.1209k.com`.
+     * Renders the returned step-by-step router/ISP guide (locally substituting placeholders like the machine's actual local IPv6/IPv4 address and gateway URL so no PII is sent/stored on the server) alongside a **"Re-test Connection"** button.
+* **Local User Workflow:**
+  * Once connected, native GUI manages sites/subdomains, shows recovery codes, displays live port status/logs, and opens site folders.
+  * Local publishing is as simple as dragging files straight into `sites/<domain>/content/`.
+* **Remote Friend Workflow (`https://<site>/_admin`):**
+  * Served over the same port 443 HTTPS connection (no second firewall port needed).
+  * **Invite-link onboarding:** Host operator creates a site and sends a one-time claim URL to their friend so the friend sets their own password.
+  * **Sandboxed File CRUD:** Strictly jailed to that site's `content/` directory (preventing `../` path traversal). Browse/create folders, rename, move, delete.
+  * **Large Media Uploads:** Chunked drag-and-drop uploads with progress bars so large 1GB+ video files don't time out, plus optional per-site disk quotas in `site.json`.
+  * **In-Browser Editor:** Built-in text/HTML/CSS/Markdown editor for quick page tweaks or pasting single-page HTML sites.
+* **Minimal Built-in Blog + RSS (Strict Anti-CMS Boundary):**
+  * **"Create Blog" & "New Post" are the hard ceiling on CMS features** (no hidden databases, no plugin systems, no virtual overlays coming from outside the folder).
+  * **100% Visible Files on Disk:** Clicking "Create Blog" drops real, editable files directly into the target folder (e.g., `style.css`, template/config, `rss.xml` / post directory). Clicking "New Post" creates a plain Markdown file (e.g., `2026-12-18-post-title.md`) and opens it in the editor; dropping `.md` files into the folder locally works identically.
+  * **Built-in RSS Generation:** Automatically keeps `rss.xml` up to date from the Markdown posts in the blog folder (whether triggered on file write or filesystem watch, everything served corresponds to plain files/templates living visibly in `content/`).
+* **Visitor Serving Behavior:**
+  * Serve `index.html` if present in a directory.
+  * **Default Auto-Index:** If `index.html` is absent, render a clean, media-friendly directory/file listing automatically.
+  * **Video Streaming:** Proper HTTP `Range` request handling so large video files scrub and stream smoothly in all browsers (including Safari/iOS).
+
+---
+
+## Central Server Monolith (`scraphost.1209k.com`)
+A single clean, **open-source** server monolith running on `scraphost.1209k.com` (living in the same Java/Bazel repo as the open-source client, running on a dual-stack instance). Because both client and server are open source, **no abuse protection relies on "secret client sauce"**—all guardrails rely on real network/IP ownership checks, cryptographic tokens, strict input enums/sanitization, and server-side rate/budget caps:
+1. **AWS Route 53 DNS Integration & Subdomain Registry:**
+   * Manages DNS records across all hosted zones in the domain pool (see `domains.txt`) via **AWS Route 53 API** (IAM-scoped solely to those Hosted Zone IDs).
+   * Exposes a dynamic list of selectable base domains (`GET /domains`) so adding a new domain to Route 53 + server config makes it available in every client immediately.
+   * **Per-Domain Registration Scoping:** Registrations are keyed by `(subdomain, base_domain)`—so `flowers.selfhost.wtf` and `flowers.scraphost.org` are independent and can be registered by two different people.
+   * **Global Reserved Names + Operator Master Recovery Code:** A single server-side **Reserved Names list** (e.g., `abuse`, `www`, `mail`, `admin`, `api`, `v4`, `v6`, `security`, `postmaster`, `login`, `paypal`, `bank`, personal handles, etc.) applies **globally across every domain in the pool**, blocking normal registration on all domains. However, the server config holds a hash of an **operator master recovery code**: supplying that recovery code through the standard reclaim/recovery flow allows the operator (and *only* the operator) to claim any unclaimed reserved name on any domain and receive normal site credentials + a site-specific recovery code for it.
+   * Rate-limits new claims per source IPv4, IPv6 `/64`, and IPv6 `/48` prefix.
+   * **Source-IP Ownership Enforcement:** HTTPS requests registering or updating an IP (or requesting a Port Test probe) **must originate from the exact IPv4 address being registered, or from within the same `/64` subnet for IPv6** (allowing an OS's temporary privacy outbound IPv6 address to register the NIC's stable IPv6 address on the same `/64`, while blocking spoofed registrations and third-party port-scan abuse). Dual-stack clients make one IPv6 API call and one IPv4 API call (e.g., `v6.scraphost.1209k.com` / `v4.scraphost.1209k.com`) so the server sees and validates both real source addresses.
+   * Updates `AAAA` (IPv6) and `A` (IPv4) records on boot or IP/prefix change—**only publishing each record (`AAAA` and/or `A`) after that protocol passes the live Port Test**.
+   * Includes a one-command **tombstone/suspend** tool to delete DNS records and lock a subdomain on abuse reports.
+2. **Apex / Root Domain Static Hosting & Downloads:**
+   * The monolith itself serves the bare root domains (`https://<domain>/`) for every domain in the pool:
+     * **Primary project domain:** Hosts the project homepage, explanation of self-hosting, installer downloads (`.exe`, `.dmg`, `.deb`), docs, and contact/abuse policy.
+     * **Secondary pool domains (e.g., `oddpages.org`, `1209a.com`, `selfhost.wtf`):** Serve a clear informational landing page explaining that subdomains are Dynamic DNS pointers to individual self-hosted machines, with links to download the app and an explicit `abuse@` contact (protecting the root domains from Google Safe Browsing / registrar confusion).
+3. **Recovery Code on Site Creation:**
+   * Generates a human-saveable recovery code when a subdomain is first registered (server stores only a hash of the recovery code).
+   * Allows reclaiming the subdomain and rotating site keys on a new computer if the original machine dies without a folder backup.
+4. **Scoped DNS-01 ACME Delegation:**
+   * Allows an authenticated site to set/clear `_acme-challenge.<name>.<chosen-domain>` TXT records in Route 53 for *its own subdomain only*.
+   * Client boxes never hold AWS credentials, and DNS-01 works without needing inbound port 80 open.
+5. **Smart Port Test Service ("Is my port 443 actually open?"):**
+   * **Independent IPv6 & IPv4 Testing:** Probes both `[<stable-ipv6>]:443` and `<public-ipv4>:443` independently and reports clear status for each (`IPv6: Live`, `IPv4: Live via UPnP`, or `IPv4: Behind ISP CGNAT`, etc.).
+   * **IPv6 Privacy Address Awareness:** Windows 11 and macOS use rotating temporary IPv6 addresses for outbound traffic by default. The Java app inspects local NICs for its **stable global unicast IPv6 address** and explicitly asks the server to probe `[<stable-ipv6>]:443`.
+   * **Challenge-Nonce Probe:** Verifies that an outside connection reaches *our exact running Java process* on 443 (also stopping generic phishing bots that aren't running the client).
+   * **Plain-English Diagnostics:**
+     * *Cannot reach server over IPv6:* Local machine/router lacks working IPv6, or ISP IPv6 is broken.
+     * *ICMPv6 `Administratively Prohibited`:* ISP routing works, home router's IPv6 firewall is blocking inbound 443 (show exact `[IPv6]:443` pinhole instructions).
+     * *Timeout / No Route:* Silent router firewall drop, ISP prefix blackhole, or IPv4 CGNAT/unforwarded NAT.
+     * *TCP `Connection Refused`:* Router passed traffic through; local OS firewall or port conflict blocked it.
+6. **Dual-Stack "What Is My IP" & ISP Lookup (`whoami`):**
+   * Using `v6.scraphost.1209k.com` (`AAAA`-only) and `v4.scraphost.1209k.com` (`A`-only), returns the caller's observed public IP address plus an ASN-based ISP name guess (e.g., via local GeoLite2-ASN / IPtoASN DB, without logging PII). Also lets the client detect ISP CGNAT by comparing UPnP-reported WAN IPv4 against `v4.` observed IPv4.
+7. **AI-Backed, Cached Router/ISP Troubleshooting Guides (`gethelp`):**
+   * Accepts normalized, **non-PII** environment traits: `(client_os, router_type, ipv4_status, ipv6_status, port_failure_mode)` plus the server's own ASN-derived `isp_guess` from the caller's source IP.
+   * Checks local server DB cache for a matching troubleshooting guide; on cache hit, returns immediately.
+   * On cache miss—with strict enum validation, alphanumeric length caps on `router_type`, per-IP/`/64`/`/48` rate limits, and a hard **daily global Gemini call cap** (so open-source protocol visibility can never be abused to run up an API bill)—asks **Gemini** to write a tailored step-by-step guide (using placeholders like `{{LOCAL_IPV6}}` / `{{GATEWAY_URL}}` that the client fills in locally), caches it in the DB for all future users on that router + ISP combo, and allows manual operator edits/overrides for known tricky ISPs (like Ziply or Astound).
+8. **Storage & Operator Tooling (SQLite + History Tables + Admin CLI — see `createtables.sql`):**
+   * Server state (registrations, registration history, reserved names, cached `gethelp` guides, `help_call_history`, rate-limit/usage counters) lives in a single **SQLite database in WAL mode** (`PRAGMA journal_mode=WAL; busy_timeout=5000`).
+   * **Per-Registration Event History (`registration_history` table):** Append-only audit/diagnostic log recording every lifecycle and IP event for a `(subdomain, base_domain)`—such as `CLAIMED`, `IPV6_UPDATED`, `IPV4_UPDATED`, `PORT_TEST_FAILED`, `ACME_CHALLENGE`, `RECOVERED`, `TOMBSTONED`—along with timestamp, old/new IPs, client OS/version/build, and an ephemeral per-JVM-startup `boot_id` (so a quick `SELECT` immediately distinguishes *"user copied their folder onto two machines running at once"* from *"one laptop roaming between Wi-Fi and Ethernet"*).
+   * **Help Call Timeline (`help_call_history` table):** Non-PII timeline of every `gethelp` request (`cache_result`, `router_type`, `isp_asn`/`isp_name`, `ipv4_status`, `ipv6_status`, `port_failure_mode`, `boot_id`, `client_version`/`client_build`) so the operator can see what router/ISP hurdles users are running into over time.
+   * **Read-only ad-hoc queries:** Operator can drop straight into `sqlite3 -readonly /var/lib/scraphost/scraphost.db` anytime to inspect live data and history timelines without risk of locking or fat-fingering tables.
+   * **Mutations via CLI tools:** All state changes (tombstoning/unsuspending a subdomain + syncing Route 53, managing reserved names, editing/pinning a `gethelp` guide) go through dedicated CLI subcommands talking to the server/DB cleanly.
+
+---
+
+## OS & Network Platform Notes
+* **Dual-Stack Socket + Automatic UPnP:** Binding `[::]:443` in Java (with dual-stack enabled) listens on both IPv6 and IPv4 with a single socket. On startup, the app automatically attempts **IPv4 UPnP / NAT-PMP / PCP** port mapping for TCP 443 (and UPnP-IGDv2 / PCP IPv6 pinhole if supported). Many consumer routers have IPv4 UPnP enabled out of the box—meaning a non-CGNAT home connection could work with zero manual router config!
+* **Windows 11:** Standard users can bind port 443 with no elevation. Windows Defender Firewall prompts once on first bind (attaches cleanly to the `jpackage` `.exe`).
+* **macOS (10.14+):** Standard users can bind ports `< 1024` with no `sudo` **as long as the socket binds wildcard `[::]:443`** (binding loopback-only `[::1]:443` fails without root on Darwin). Built-in Application Firewall is off by default; signed `.app` remembers user approval if enabled.
+* **Linux / Raspberry Pi:** Kernel blocks `< 1024` for unprivileged users by default; installer/setup script configures `setcap cap_net_bind_service=+ep`, `sysctl net.ipv4.ip_unprivileged_port_start=443` (applies to IPv6 too), or systemd `AmbientCapabilities=CAP_NET_BIND_SERVICE`.
+* **Home Router IPv6 Firewalls:** Even without NAT, consumer routers enable stateful IPv6 firewalls by default. Users will open inbound TCP 443 to the host's stable IPv6 (with optional UPnP-IGDv2 / PCP automatic pinhole attempt as a bonus).
+
+---
+
+## DevOps, Build & Testing Workflow
+* **Server Deployment (`potato` → `scraphost.1209k.com`):**
+  * Single deploy script (`set -eu`) run on `potato` that executes unit tests, builds the server artifact, pushes either a self-contained deploy JAR via `rsync` (atomic temp-file + move) or a Docker image to `repo.1209k.com` (if Docker is used on `scraphost.1209k.com`, run with `--network=host` so native IPv6 source addresses and ICMPv6 port-test diagnostics aren't mangled by Docker NAT), and SSHes into `scraphost.1209k.com` to trigger the rollover/restart.
+* **Windows `jpackage` Build Loop via Dropbox (`~/Dropbox/scraphost/winbuild`):**
+  * `potato` drops the built client JAR plus a small SHA-256 manifest file into `~/Dropbox/scraphost/winbuild/`.
+  * A watcher script on the Windows machine waits for a new JAR whose SHA-256 matches the manifest (preventing partial-sync reads while Dropbox is mid-transfer), runs `jpackage`, and writes the finished Windows installer/binaries to a temp file and moves them into Dropbox output—where `potato` can also pick them up to publish onto the download site.
+* **Domain Registration & Route 53 Provisioning (No Manual NS Copy-Paste, No Cloudflare):**
+  * Register supported TLDs (`.com`, `.org`, `.wtf`) directly through **AWS Route 53 Registrar** (`route53domains` API/CLI), which automatically creates the Route 53 Hosted Zone and wires up `NS` delegation in one step.
+  * For any TLD AWS Registrar doesn't sell directly (like `.garden`), use **Porkbun**'s JSON API (`POST /domain/updateNs/{domain}`) in an idempotent provisioning script to push the Route 53 Hosted Zone's 4 assigned nameservers automatically.
+  * Automated domain onboarding script also sets the apex `A`/`AAAA` records pointing to `scraphost.1209k.com`.
+* **Testing Strategy ("Test in Production"):**
+  * No separate staging environment or duplicate test domains.
+  * Step 1: Repeatable local Bazel unit tests (`bazel test //...`).
+  * Step 2: Deploy to production (`scraphost.1209k.com`) and run automated integration tests directly against the live service.
+  * Step 3: End-to-end client testing from a dedicated Linux VM on the backend network (NAT IPv4 + real global IPv6) acting just like a normal residential user.
+
+---
+
+## Future / v2+ Ideas
+* **v2 — "Web-Dev-in-a-Box" (Mini AI Studio on the Cheap):**
+  * Chat sidebar inside `/_admin` where a friend can type: *"Hey, I put a bunch of pictures in here, can you make a site that organizes them by date?"*
+  * Backed by a cheap cloud LLM API key (e.g., Gemini Flash) configured on the host—or a local model—with sandboxed tools (`list_files` + image EXIF/mtime metadata, `read_file`, `write_file`) strictly scoped to that site's `content/` folder, plus automatic snapshots in a hidden history folder for one-click undo.
+  * Generates plain static `index.html` / `style.css` / `script.js`, so serving visitors costs zero ongoing tokens.
+* **v3+ — Rich Built-In Media Experiences (Music, Audiobooks, Jellyfin-style Video):**
+  * Built-in web media players for folders of audio/music streams and Audiobookshelf-style audiobook playback (chapter navigation, remembering playback progress, RSS/podcast-feed style consumption).
+  * Video transcoding & adaptive streaming (Jellyfin-style): handling weird codecs/containers browsers don't play natively and multi-bitrate HLS/DASH streaming (either via bundled/detected `ffmpeg` on upload or live on-the-fly transcoding).
+
+---
+
+## Related Spec Files
+* `createtables.sql` — SQLite schema & indexes bundled into `scraphost_server` to initialize `scraphost.db`
+
+---
+
+## Operator / Infra Setup Todo List
+* [x] Create dual-stack VM (`scraphost.1209k.com` for SSH management; public endpoints live at `scraphost.org`, `A`-only `v4.scraphost.org`, and `AAAA`-only `v6.scraphost.org`)
+* [x] Create client test Linux VM on backend network (NAT IPv4 + real global IPv6 — `nerd@scraphost-client`)
+* [x] Set up dedicated AWS root account for ScrapHost
+* [x] Create scoped IAM identity with Route 53 permissions
+* [x] Register initial domain pool on Porkbun & delegate to Route 53 (`scraphost.org`, `crawler.garden`, `feralweb.org`, `homepublish.org`, `huthost.com`, `oddpages.org`, `selfhost.wtf`, `underdesk.org`)
+
+---
+
+## Open Questions for Later
+* **Primary Public Domain Selection:** Working project/app name is **ScrapHost** (`scraphost`, monolith at `scraphost.1209k.com`); decide which domains from `domains.txt` (e.g., `scraphost.org` + pool domains) to register first.
+* **Email Forwarding / Abuse Mailbox:** Pick an email forwarding or multi-domain mailbox setup (e.g., registrar forwarding / ForwardEmail / Migadu / Purelymail) for `abuse@` and `contact@` across the domain pool.
+* **Advanced DYNDNS Mode:** Optional plugins/hooks in `site.json` for power users bringing their own domain + DNS API keys without using the default server.

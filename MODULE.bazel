@@ -1,0 +1,35 @@
+module(
+    name = "scraphost",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rules_jvm_external", version = "6.2")
+
+maven = use_extension("@rules_jvm_external//:extensions.bzl", "maven")
+maven.install(
+    artifacts = [
+        "com.fasterxml.jackson.core:jackson-annotations:2.18.2",
+        "com.fasterxml.jackson.core:jackson-core:2.18.2",
+        "com.fasterxml.jackson.core:jackson-databind:2.18.2",
+        "com.formdev:flatlaf:3.5.4",
+        "junit:junit:4.13.2",
+        "org.bouncycastle:bcpkix-jdk18on:1.79",
+        "org.bouncycastle:bcprov-jdk18on:1.79",
+        "org.commonmark:commonmark:0.24.0",
+        "org.eclipse.jetty.http2:jetty-http2-server:12.0.16",
+        "org.eclipse.jetty:jetty-alpn-java-server:12.0.16",
+        "org.eclipse.jetty:jetty-server:12.0.16",
+        "org.shredzone.acme4j:acme4j-client:3.5.0",
+        "org.slf4j:slf4j-api:2.0.16",
+        "org.slf4j:slf4j-simple:2.0.16",
+        "org.xerial:sqlite-jdbc:3.47.1.0",
+        "software.amazon.awssdk:auth:2.31.19",
+        "software.amazon.awssdk:regions:2.31.19",
+        "software.amazon.awssdk:route53:2.31.19",
+        "software.amazon.awssdk:route53domains:2.31.19",
+    ],
+    repositories = [
+        "https://repo1.maven.org/maven2",
+    ],
+)
+use_repo(maven, "maven")

@@ -1,0 +1,12 @@
+/bazel-*
+*.class
+*.swp
+*~
+.DS_Store
+/dist/
+/tmp-workspace/
+keys.txt
+todo.txt
+*.secret
+.env
+.env.*
