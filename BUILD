@@ -20,6 +20,7 @@ java_library(
     deps = [
         ":scraphost_common",
         "@maven//:com_fasterxml_jackson_core_jackson_databind",
+        "@maven//:org_commonmark_commonmark",
         "@maven//:org_eclipse_jetty_http2_jetty_http2_server",
         "@maven//:org_eclipse_jetty_jetty_alpn_java_server",
         "@maven//:org_eclipse_jetty_jetty_alpn_server",

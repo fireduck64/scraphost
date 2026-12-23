@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{PAGE_TITLE}}</title>
+  <link rel="icon" type="image/png" sizes="32x32" href="/favicon.png">
+  <link rel="icon" href="/favicon.ico">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="top-header">
+    <div class="nav-wrap">
+      <a class="brand" href="/"><img class="brand-icon" src="/favicon.png" alt="" width="24" height="24"><span>ScrapHost</span></a>
+      <nav class="main-nav">
+        <a href="/how-it-works">How It Works</a>
+        <a href="/why-self-host">Why Self-Host</a>
+        <a href="/complain-about-ipv6">IPv6 &amp; ISPs</a>
+        <a href="/privacy">Privacy</a>
+        <a href="/about">About &amp; Abuse</a>
+        <a href="https://github.com/fireduck64/scraphost">GitHub &nearr;</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="content">
+    {{CONTENT}}
+  </main>
+
+  <footer class="site-footer">
+    <p>
+      <strong>ScrapHost</strong> is open-source software (<a href="https://github.com/fireduck64/scraphost">source &amp; issue tracker on GitHub</a>).
+      Subdomains point directly via DNS to users' own machines—we do not host or proxy user content.
+      Report subdomain abuse to <a href="mailto:{{ABUSE_EMAIL}}"><code>{{ABUSE_EMAIL}}</code></a>.
+    </p>
+  </footer>
+</body>
+</html>

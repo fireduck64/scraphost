@@ -446,6 +446,48 @@ public class ServerMonolithTest {
           "bootNewPC",
           ApiModels.ErrorResponse.class,
           403);
+
+      // 13. Primary web/ Markdown rendering, clean URLs, {{DOWNLOADS}} injection & _template blocking
+      Files.createDirectories(config.staticWebDir());
+      Files.createDirectories(config.downloadsDir());
+      Files.writeString(
+          config.downloadsDir().resolve("ScrapHost-latest.msi"),
+          "fake-msi-bytes",
+          StandardCharsets.UTF_8);
+      Files.writeString(
+          config.staticWebDir().resolve("_template.html"),
+          "<!DOCTYPE html><html><head><title>{{PAGE_TITLE}}</title></head><body>{{CONTENT}}</body></html>",
+          StandardCharsets.UTF_8);
+      Files.writeString(
+          config.staticWebDir().resolve("index.md"),
+          "# ScrapHost Home\n\nWelcome!\n\n{{DOWNLOADS}}\n",
+          StandardCharsets.UTF_8);
+      Files.writeString(
+          config.staticWebDir().resolve("how-it-works.md"),
+          "# How It Works\n\nZero proxy magic.\n",
+          StandardCharsets.UTF_8);
+
+      HttpResponse<String> homeResp =
+          http.send(
+              HttpRequest.newBuilder(URI.create(baseUrl + "/")).GET().build(),
+              HttpResponse.BodyHandlers.ofString());
+      assertEquals(200, homeResp.statusCode());
+      assertTrue(homeResp.body().contains("<title>ScrapHost Home</title>"));
+      assertTrue(homeResp.body().contains("ScrapHost-latest.msi"));
+
+      HttpResponse<String> howResp =
+          http.send(
+              HttpRequest.newBuilder(URI.create(baseUrl + "/how-it-works")).GET().build(),
+              HttpResponse.BodyHandlers.ofString());
+      assertEquals(200, howResp.statusCode());
+      assertTrue(howResp.body().contains("<title>How It Works — ScrapHost</title>"));
+      assertTrue(howResp.body().contains("Zero proxy magic."));
+
+      HttpResponse<String> tplBlocked =
+          http.send(
+              HttpRequest.newBuilder(URI.create(baseUrl + "/_template.html")).GET().build(),
+              HttpResponse.BodyHandlers.ofString());
+      assertEquals(404, tplBlocked.statusCode());
     } finally {
       fakeClient.stop();
     }

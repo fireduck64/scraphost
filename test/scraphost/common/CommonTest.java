@@ -50,6 +50,13 @@ public class CommonTest {
     Inet6Address linkLocal = (Inet6Address) IpUtil.parseLiteral("fe80::1").orElseThrow();
     assertFalse(IpUtil.isGlobalUnicastIpv6(linkLocal));
 
+    Inet6Address eui64 =
+        (Inet6Address) IpUtil.parseLiteral("2602:f687:1:c5ab:dcec:b2ff:fecc:ff02").orElseThrow();
+    Inet6Address opaque7217 =
+        (Inet6Address) IpUtil.parseLiteral("2602:f687:1:c5ab:fd98:b42:32a0:1f9c").orElseThrow();
+    assertTrue(IpUtil.isModifiedEui64(eui64));
+    assertFalse(IpUtil.isModifiedEui64(opaque7217));
+
     Inet4Address cgnat = (Inet4Address) IpUtil.parseLiteral("100.64.12.9").orElseThrow();
     Inet4Address pub4 = (Inet4Address) IpUtil.parseLiteral("8.8.8.8").orElseThrow();
     assertTrue(IpUtil.isCgnatIpv4(cgnat));

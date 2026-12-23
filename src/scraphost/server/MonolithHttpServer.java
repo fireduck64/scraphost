@@ -17,6 +17,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
+import org.commonmark.node.Node;
+import org.commonmark.parser.Parser;
+import org.commonmark.renderer.html.HtmlRenderer;
 import org.eclipse.jetty.alpn.server.ALPNServerConnectionFactory;
 import org.eclipse.jetty.http.HttpHeader;
 import org.eclipse.jetty.http2.server.HTTP2ServerConnectionFactory;
@@ -94,6 +97,8 @@ public final class MonolithHttpServer implements AutoCloseable {
           "NONCE_MISMATCH",
           "NO_PUBLIC_IP");
   private static final long DNS_TTL_SECONDS = 60L;
+  private static final Parser MD_PARSER = Parser.builder().build();
+  private static final HtmlRenderer MD_RENDERER = HtmlRenderer.builder().build();
 
   private final ServerConfig config;
   private final ServerDatabase db;
@@ -879,30 +884,6 @@ public final class MonolithHttpServer implements AutoCloseable {
     String host = extractHostWithoutPort(request);
     String path = Request.getPathInContext(request);
 
-    // Serve custom static override file from staticWebDir if present
-    if (config.staticWebDir() != null && Files.isDirectory(config.staticWebDir())) {
-      String rel = "/".equals(path) ? "index.html" : path.substring(1);
-      Path candidate = config.staticWebDir().resolve(rel).normalize();
-      if (candidate.startsWith(config.staticWebDir().normalize())
-          && Files.isRegularFile(candidate)) {
-        String ct = Files.probeContentType(candidate);
-        response
-            .getHeaders()
-            .put(HttpHeader.CONTENT_TYPE, ct == null ? "application/octet-stream" : ct);
-        response.setStatus(200);
-        try (OutputStream out = Content.Sink.asOutputStream(response)) {
-          Files.copy(candidate, out);
-        }
-        callback.succeeded();
-        return;
-      }
-    }
-
-    if (!"/".equals(path) && !"/index.html".equals(path)) {
-      sendText(response, callback, 404, "text/plain; charset=utf-8", "Not Found\n");
-      return;
-    }
-
     Optional<DomainRow> domOpt = db.getDomain(host);
     boolean isPrimary =
         domOpt.map(DomainRow::isPrimary).orElse(true)
@@ -915,11 +896,170 @@ public final class MonolithHttpServer implements AutoCloseable {
             .findFirst()
             .orElse("scraphost.org");
 
+    // Serve shared favicon assets across both primary and secondary apex domains
+    if (("/favicon.png".equals(path) || "/favicon.ico".equals(path))
+        && config.staticWebDir() != null
+        && Files.isDirectory(config.staticWebDir())) {
+      if (tryServePrimaryWebDir(path, response, callback)) {
+        return;
+      }
+    }
+
+    // On the primary domain (scraphost.org), serve Markdown pages & static assets from staticWebDir
+    if (isPrimary
+        && config.staticWebDir() != null
+        && Files.isDirectory(config.staticWebDir())) {
+      if (tryServePrimaryWebDir(path, response, callback)) {
+        return;
+      }
+    }
+
+    if (!"/".equals(path) && !"/index.html".equals(path)) {
+      sendText(response, callback, 404, "text/plain; charset=utf-8", "Not Found\n");
+      return;
+    }
+
     String html = buildApexHtml(host, isPrimary, primaryDomain);
     sendText(response, callback, 200, "text/html; charset=utf-8", html);
   }
 
-  private String buildApexHtml(String host, boolean isPrimary, String primaryDomain) {
+  private boolean tryServePrimaryWebDir(
+      String rawPath, Response response, Callback callback) throws IOException {
+    if (rawPath == null
+        || rawPath.contains("..")
+        || rawPath.contains("\\")
+        || rawPath.indexOf('\0') >= 0) {
+      return false;
+    }
+    Path webRoot = config.staticWebDir().toAbsolutePath().normalize();
+    String rel = "/".equals(rawPath) ? "" : rawPath.substring(1);
+    while (rel.endsWith("/") && !rel.isEmpty()) {
+      rel = rel.substring(0, rel.length() - 1);
+    }
+
+    // Block dotfiles and underscore-prefixed layout files (e.g. _template.html)
+    if (!rel.isEmpty()) {
+      for (String seg : rel.split("/")) {
+        if (seg.startsWith(".") || seg.startsWith("_")) {
+          sendText(response, callback, 404, "text/plain; charset=utf-8", "Not Found\n");
+          return true;
+        }
+      }
+    }
+
+    Path matched = resolvePrimaryWebFile(webRoot, rel);
+    if (matched == null) {
+      if (!"/".equals(rawPath) && !"/index.html".equals(rawPath)) {
+        sendText(response, callback, 404, "text/plain; charset=utf-8", "Not Found\n");
+        return true;
+      }
+      return false;
+    }
+
+    String nameLower = matched.getFileName().toString().toLowerCase(Locale.ROOT);
+    if (nameLower.endsWith(".md")) {
+      String html = renderPrimaryMarkdownPage(webRoot, matched);
+      sendText(response, callback, 200, "text/html; charset=utf-8", html);
+      return true;
+    }
+
+    response.getHeaders().put(HttpHeader.CONTENT_TYPE, detectWebAssetMime(matched));
+    response.getHeaders().put(HttpHeader.CONTENT_LENGTH, Files.size(matched));
+    response.setStatus(200);
+    try (OutputStream out = Content.Sink.asOutputStream(response)) {
+      Files.copy(matched, out);
+    }
+    callback.succeeded();
+    return true;
+  }
+
+  private static Path resolvePrimaryWebFile(Path webRoot, String rel) {
+    List<String> candidates =
+        rel.isEmpty()
+            ? List.of("index.html", "index.md")
+            : (!rel.contains(".")
+                ? List.of(rel + ".html", rel + ".md", rel + "/index.html", rel + "/index.md")
+                : List.of(rel));
+    for (String c : candidates) {
+      Path p = webRoot.resolve(c).normalize();
+      if (p.startsWith(webRoot) && Files.isRegularFile(p)) {
+        return p;
+      }
+    }
+    return null;
+  }
+
+  private String renderPrimaryMarkdownPage(Path webRoot, Path mdFile) throws IOException {
+    String rawMd = Files.readString(mdFile, StandardCharsets.UTF_8);
+    String heading = extractFirstMarkdownHeading(rawMd);
+    boolean isIndex = "index.md".equalsIgnoreCase(mdFile.getFileName().toString());
+    String pageTitle =
+        heading == null
+            ? "ScrapHost"
+            : (isIndex || heading.toLowerCase(Locale.ROOT).contains("scraphost")
+                ? heading
+                : (heading + " — ScrapHost"));
+
+    Node doc = MD_PARSER.parse(rawMd);
+    String bodyHtml = MD_RENDERER.render(doc);
+
+    String downloadsBox = buildDownloadsBoxHtml();
+    bodyHtml =
+        bodyHtml
+            .replace("<p>{{DOWNLOADS}}</p>", downloadsBox)
+            .replace("{{DOWNLOADS}}", downloadsBox)
+            .replace("{{ABUSE_EMAIL}}", escapeHtml(config.abuseEmail()));
+
+    Path tplPath = webRoot.resolve("_template.html");
+    String tpl =
+        Files.isReadable(tplPath)
+            ? Files.readString(tplPath, StandardCharsets.UTF_8)
+            : "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+                + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                + "<title>{{PAGE_TITLE}}</title><link rel=\"stylesheet\" href=\"/style.css\">"
+                + "</head><body><main>{{CONTENT}}</main></body></html>";
+
+    return tpl.replace("{{PAGE_TITLE}}", escapeHtml(pageTitle))
+        .replace("{{ABUSE_EMAIL}}", escapeHtml(config.abuseEmail()))
+        .replace("{{CONTENT}}", bodyHtml);
+  }
+
+  private static String extractFirstMarkdownHeading(String md) {
+    for (String line : md.split("\n")) {
+      String t = line.trim();
+      if (t.startsWith("# ")) {
+        return t.substring(2).trim();
+      }
+    }
+    return null;
+  }
+
+  private static String detectWebAssetMime(Path file) {
+    String name = file.getFileName().toString().toLowerCase(Locale.ROOT);
+    int dot = name.lastIndexOf('.');
+    String ext = dot >= 0 ? name.substring(dot + 1) : "";
+    return switch (ext) {
+      case "html", "htm" -> "text/html; charset=utf-8";
+      case "css" -> "text/css; charset=utf-8";
+      case "js" -> "application/javascript; charset=utf-8";
+      case "svg" -> "image/svg+xml";
+      case "png" -> "image/png";
+      case "jpg", "jpeg" -> "image/jpeg";
+      case "webp" -> "image/webp";
+      case "ico" -> "image/x-icon";
+      case "txt" -> "text/plain; charset=utf-8";
+      default -> {
+        try {
+          String ct = Files.probeContentType(file);
+          yield ct != null ? ct : "application/octet-stream";
+        } catch (IOException e) {
+          yield "application/octet-stream";
+        }
+      }
+    };
+  }
+
+  private String buildDownloadsBoxHtml() {
     StringBuilder downloadsHtml = new StringBuilder();
     if (config.downloadsDir() != null && Files.isDirectory(config.downloadsDir())) {
       try (var stream = Files.list(config.downloadsDir())) {
@@ -933,7 +1073,7 @@ public final class MonolithHttpServer implements AutoCloseable {
                         .thenComparing(p -> p.getFileName().toString()))
                 .toList();
         if (!files.isEmpty()) {
-          downloadsHtml.append("<h2>Downloads</h2><ul>");
+          downloadsHtml.append("<div class=\"box downloads-box\"><h2>Downloads</h2><ul>");
           for (Path f : files) {
             String rawName = f.getFileName().toString();
             String name = escapeHtml(rawName);
@@ -942,9 +1082,9 @@ public final class MonolithHttpServer implements AutoCloseable {
             if ("ScrapHost-latest.msi".equals(rawName)) {
               note = " <strong>(Windows 10/11 Installer — Recommended, " + mb + " MB)</strong>";
             } else if (rawName.endsWith(".msi")) {
-              note = " <span style=\"color:#57606a\">(Windows MSI, " + mb + " MB)</span>";
+              note = " <span class=\"muted\">(Windows MSI, " + mb + " MB)</span>";
             } else if (rawName.endsWith(".jar")) {
-              note = " <span style=\"color:#57606a\">(Linux / macOS Java 21+ JAR, " + mb + " MB)</span>";
+              note = " <span class=\"muted\">(Linux / macOS Java 21+ JAR, " + mb + " MB)</span>";
             }
             downloadsHtml
                 .append("<li><a href=\"/downloads/")
@@ -955,12 +1095,19 @@ public final class MonolithHttpServer implements AutoCloseable {
                 .append(note)
                 .append("</li>");
           }
-          downloadsHtml.append("</ul>");
+          downloadsHtml.append("</ul></div>");
         }
       } catch (IOException ignored) {
       }
     }
+    if (downloadsHtml.isEmpty()) {
+      return "<div class=\"box downloads-box\"><strong>Downloads:</strong> Client installers for Windows, macOS, and Linux will appear here once published.</div>";
+    }
+    return downloadsHtml.toString();
+  }
 
+  private String buildApexHtml(String host, boolean isPrimary, String primaryDomain) {
+    String downloadsBox = buildDownloadsBoxHtml();
     String escapedHost = escapeHtml(host);
     String escapedAbuse = escapeHtml(config.abuseEmail());
     String escapedPrimary = escapeHtml(primaryDomain);
@@ -968,17 +1115,17 @@ public final class MonolithHttpServer implements AutoCloseable {
     if (isPrimary) {
       return "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
           + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+          + "<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"/favicon.png\">"
+          + "<link rel=\"icon\" href=\"/favicon.ico\">"
           + "<title>ScrapHost — Self-Host Your Own Corner of the Web</title>"
           + "<style>body{font-family:system-ui,sans-serif;max-width:720px;margin:3rem auto;padding:0 1.25rem;line-height:1.6;color:#1f2328;background:#fafaf8}"
-          + "code{background:#eee;padding:2px 6px;border-radius:4px}a{color:#0969da}.box{background:#fff;border:1px solid #d0d7de;border-radius:8px;padding:1.25rem;margin:1.5rem 0}</style>"
+          + "code{background:#eee;padding:2px 6px;border-radius:4px}a{color:#0969da}.box{background:#fff;border:1px solid #d0d7de;border-radius:8px;padding:1.25rem;margin:1.5rem 0}.muted{color:#57606a}</style>"
           + "</head><body>"
           + "<h1>ScrapHost</h1>"
           + "<p><strong>Turn your computer into your own web publisher.</strong> ScrapHost is an open-source, "
           + "IPv6-first self-hosting app for artists, writers, and friend groups. Drop files, photos, videos, "
           + "or Markdown posts into a single portable folder and get a live HTTPS site with automatic Let's Encrypt TLS.</p>"
-          + (downloadsHtml.isEmpty()
-              ? "<div class=\"box\"><strong>Downloads:</strong> Client installers for Windows, macOS, and Linux will appear here once published.</div>"
-              : "<div class=\"box\">" + downloadsHtml + "</div>")
+          + downloadsBox
           + "<div class=\"box\"><h3>Dynamic DNS &amp; Abuse Policy</h3>"
           + "<p>ScrapHost provides free Dynamic DNS subdomains. ScrapHost does <strong>not</strong> host, proxy, or cache "
           + "user content—all subdomain traffic connects directly end-to-end to individual users' self-hosted IP addresses.</p>"
@@ -991,6 +1138,8 @@ public final class MonolithHttpServer implements AutoCloseable {
     } else {
       return "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
           + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+          + "<link rel=\"icon\" type=\"image/png\" sizes=\"32x32\" href=\"/favicon.png\">"
+          + "<link rel=\"icon\" href=\"/favicon.ico\">"
           + "<title>"
           + escapedHost
           + " — ScrapHost Dynamic DNS Domain</title>"

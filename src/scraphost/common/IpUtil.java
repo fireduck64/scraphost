@@ -255,6 +255,18 @@ public final class IpUtil {
   }
 
   /**
+   * Returns true if the 64-bit interface identifier uses legacy Modified EUI-64
+   * formatting (bytes 11 and 12 equal ff:fe, derived from the NIC's MAC address).
+   */
+  public static boolean isModifiedEui64(Inet6Address addr) {
+    if (addr == null) {
+      return false;
+    }
+    byte[] b = addr.getAddress();
+    return b.length == 16 && (b[11] & 0xFF) == 0xFF && (b[12] & 0xFF) == 0xFE;
+  }
+
+  /**
    * Discovers global unicast IPv6 addresses on active local network interfaces,
    * prioritizing permanent/stable addresses ahead of temporary privacy addresses
    * and completely excluding deprecated/tentative addresses (using /proc/net/if_inet6

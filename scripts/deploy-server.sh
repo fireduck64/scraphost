@@ -43,6 +43,11 @@ fi
 rsync -avP --delete --delay-updates "${STAGE_DL}/" "${TARGET_HOST}:${REMOTE_DATA_DIR}/downloads/"
 rm -rf "${STAGE_DL}"
 
+if [[ -d "web" ]]; then
+  echo "[3c/5] Syncing web/ Markdown docs & static assets to ${TARGET_HOST}:${REMOTE_DATA_DIR}/web/..."
+  rsync -avP --delete --delay-updates web/ "${TARGET_HOST}:${REMOTE_DATA_DIR}/web/"
+fi
+
 echo "[4/5] Installing/updating systemd unit and restarting scraphost.service..."
 ssh "${TARGET_HOST}" "id -u scraphost >/dev/null 2>&1 || useradd --system --home-dir '${REMOTE_DATA_DIR}' --shell /usr/sbin/nologin scraphost
 touch /etc/default/scraphost

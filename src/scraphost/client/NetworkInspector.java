@@ -246,6 +246,16 @@ public final class NetworkInspector {
             + ipv6Status
             + "), IPv4 status="
             + ipv4Status);
+    if (targetV6 != null) {
+      IpUtil.parseLiteral(targetV6)
+          .filter(Inet6Address.class::isInstance)
+          .map(Inet6Address.class::cast)
+          .filter(IpUtil::isModifiedEui64)
+          .ifPresent(
+              a ->
+                  log.accept(
+                      "[NET] Note: Your OS is embedding your network card's MAC address in its IPv6 address (EUI-64); enable stable-privacy addressing if you want to hide hardware vendor info."));
+    }
 
     // 3. Live 2-step Port Tests on port 443 (with 1 automatic retry on TIMEOUT in case user is clicking OS firewall popup!)
     PortTestResponse v6Test = null;
