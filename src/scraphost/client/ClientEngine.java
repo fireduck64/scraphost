@@ -34,6 +34,8 @@ public final class ClientEngine implements AutoCloseable {
   private final AcmeCertManager acme;
   private final ScheduledExecutorService scheduler;
   private final Consumer<String> logger;
+  private final java.util.concurrent.atomic.AtomicInteger maintenanceTickCount =
+      new java.util.concurrent.atomic.AtomicInteger(0);
   private volatile StartupNetworkReport latestNetworkReport;
   private volatile boolean duplicateInstanceDetected;
   private volatile boolean enableAcmeAutoIssue = true;
@@ -96,6 +98,10 @@ public final class ClientEngine implements AutoCloseable {
 
   public StartupNetworkReport latestNetworkReport() {
     return latestNetworkReport;
+  }
+
+  void setLatestNetworkReportForTest(StartupNetworkReport report) {
+    this.latestNetworkReport = report;
   }
 
   public boolean duplicateInstanceDetected() {
@@ -268,8 +274,12 @@ public final class ClientEngine implements AutoCloseable {
     }
 
     step.accept("Step 2/3: Publishing DNS records for " + site.fqdn() + "...");
-    try {
-      if (rep.ipv6Reachable() && rep.localStableIpv6() != null) {
+    boolean v6Ok = rep.ipv6Reachable() && rep.localStableIpv6() != null;
+    boolean v4Ok = rep.ipv4Reachable() && rep.observedPublicIpv4() != null;
+    DnsUpdateResponse latestResp = null;
+
+    if (v6Ok) {
+      try {
         DnsUpdateResponse r6 =
             broker.upsertSiteDnsWithProbe(
                 site.baseDomain(),
@@ -279,6 +289,7 @@ public final class ClientEngine implements AutoCloseable {
                 rep.localStableIpv6(),
                 quietUnchangedHeartbeat,
                 webServer);
+        latestResp = r6;
         if (r6.duplicateInstanceWarning()) {
           this.duplicateInstanceDetected = true;
           log("WARNING: Another computer appears to be updating " + site.fqdn() + " at the same time!");
@@ -286,13 +297,13 @@ public final class ClientEngine implements AutoCloseable {
         if (!quietUnchangedHeartbeat || r6.route53Changed()) {
           log("Published AAAA for " + site.fqdn() + " -> " + r6.publishedIpv6());
         }
+      } catch (Exception e) {
+        log("IPv6 DNS update skipped/failed for " + site.fqdn() + ": " + e.getMessage());
       }
-    } catch (Exception e) {
-      log("IPv6 DNS update skipped/failed for " + site.fqdn() + ": " + e.getMessage());
     }
 
-    try {
-      if (rep.ipv4Reachable() && rep.observedPublicIpv4() != null) {
+    if (v4Ok) {
+      try {
         DnsUpdateResponse r4 =
             broker.upsertSiteDnsWithProbe(
                 site.baseDomain(),
@@ -302,15 +313,52 @@ public final class ClientEngine implements AutoCloseable {
                 rep.observedPublicIpv4(),
                 quietUnchangedHeartbeat,
                 webServer);
+        latestResp = r4;
         if (r4.duplicateInstanceWarning()) {
           this.duplicateInstanceDetected = true;
         }
         if (!quietUnchangedHeartbeat || r4.route53Changed()) {
           log("Published A for " + site.fqdn() + " -> " + r4.publishedIpv4());
         }
+      } catch (Exception e) {
+        log("IPv4 DNS update skipped/failed for " + site.fqdn() + ": " + e.getMessage());
       }
-    } catch (Exception e) {
-      log("IPv4 DNS update skipped/failed for " + site.fqdn() + ": " + e.getMessage());
+    }
+
+    // Whenever one protocol is live and the other is unreachable, clear any stale DNS record
+    // on the unreachable protocol so dual-stack / single-stack visitors aren't sent to a dead IP.
+    if (v6Ok && !v4Ok) {
+      if (latestResp == null || latestResp.publishedIpv4() != null) {
+        try {
+          String staleV4 = latestResp != null ? latestResp.publishedIpv4() : null;
+          DnsUpdateResponse cleared =
+              broker.clearSiteDns(site.baseDomain(), site.subdomain(), site.authToken(), "IPV4");
+          if (cleared.route53Changed()) {
+            log(
+                "Cleared unreachable IPv4 A record for "
+                    + site.fqdn()
+                    + (staleV4 != null ? " (was " + staleV4 + ")" : ""));
+          }
+        } catch (Exception e) {
+          log("IPv4 DNS clear skipped/failed for " + site.fqdn() + ": " + e.getMessage());
+        }
+      }
+    } else if (v4Ok && !v6Ok) {
+      if (latestResp == null || latestResp.publishedIpv6() != null) {
+        try {
+          String staleV6 = latestResp != null ? latestResp.publishedIpv6() : null;
+          DnsUpdateResponse cleared =
+              broker.clearSiteDns(site.baseDomain(), site.subdomain(), site.authToken(), "IPV6");
+          if (cleared.route53Changed()) {
+            log(
+                "Cleared unreachable IPv6 AAAA record for "
+                    + site.fqdn()
+                    + (staleV6 != null ? " (was " + staleV6 + ")" : ""));
+          }
+        } catch (Exception e) {
+          log("IPv6 DNS clear skipped/failed for " + site.fqdn() + ": " + e.getMessage());
+        }
+      }
     }
 
     if (enableAcmeAutoIssue && acme.needsIssuanceOrRenewal(site.fqdn())) {
@@ -348,15 +396,21 @@ public final class ClientEngine implements AutoCloseable {
 
   private void backgroundMaintenanceTick() {
     try {
+      int tick = maintenanceTickCount.incrementAndGet();
       StartupNetworkReport prev = this.latestNetworkReport;
       var v6Cands = scraphost.common.IpUtil.discoverLocalGlobalIpv6Candidates();
       String curStableV6 =
           v6Cands.isEmpty() ? null : scraphost.common.IpUtil.normalizeIp(v6Cands.get(0));
+      String curLanV4 = NetworkInspector.discoverLocalLanIpv4().orElse(null);
 
+      // Re-run full check if local IPv6/IPv4 changed, no protocol was reachable,
+      // or every 30 minutes (6 x 5m ticks) to renew 1-hour UPnP leases & verify external ports.
       boolean ipUnchanged =
           prev != null
               && prev.anyReachable()
-              && java.util.Objects.equals(prev.localStableIpv6(), curStableV6);
+              && (tick % 6 != 0)
+              && java.util.Objects.equals(prev.localStableIpv6(), curStableV6)
+              && java.util.Objects.equals(prev.localLanIpv4(), curLanV4);
 
       if (!ipUnchanged) {
         runNetworkCheck();

@@ -4,6 +4,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -356,12 +357,44 @@ public class ClientIntegrationTest {
         assertEquals("kiln.selfhost.wtf", claimed.site().fqdn());
         assertNotNull(claimed.recoveryCode());
 
-        // Verify DNS record was actually published in monolith DNS after passing live 2-step probe!
-        String pubA = dns.getRecord("Z_WTF", "kiln.selfhost.wtf", "A");
-        String pubAAAA = dns.getRecord("Z_WTF", "kiln.selfhost.wtf", "AAAA");
-        assertTrue(
-            "At least one of A (127.0.0.1) or AAAA (::1) must be published",
-            "127.0.0.1".equals(pubA) || "::1".equals(pubAAAA));
+        // 1. Force dual-stack reachable (::1 and 127.0.0.1) -> BOTH AAAA and A are published via live 2-step probes!
+        var okV6 = new scraphost.common.ApiModels.PortTestResponse(true, "::1", "IPV6", "NONE", "ok", 1L);
+        var okV4 = new scraphost.common.ApiModels.PortTestResponse(true, "127.0.0.1", "IPV4", "NONE", "ok", 1L);
+        var failV6 = new scraphost.common.ApiModels.PortTestResponse(false, "::1", "IPV6", "TIMEOUT", "blocked", 1L);
+        var failV4 = new scraphost.common.ApiModels.PortTestResponse(false, "127.0.0.1", "IPV4", "TIMEOUT", "blocked", 1L);
+
+        engine.setLatestNetworkReportForTest(
+            new NetworkInspector.StartupNetworkReport(
+                "::1", "127.0.0.1", null, "Test Router", "LOCAL", "Local",
+                "::1", "127.0.0.1", "PUBLIC", "PUBLIC", false, okV6, okV4));
+        engine.syncAllSitesDnsAndCerts();
+        assertEquals("::1", dns.getRecord("Z_WTF", "kiln.selfhost.wtf", "AAAA"));
+        assertEquals("127.0.0.1", dns.getRecord("Z_WTF", "kiln.selfhost.wtf", "A"));
+
+        // 2. Transition from dual-stack -> IPv6-only (wee.selfhost.wtf repro!):
+        //    Stale IPv4 A record MUST be deleted from DNS and SQLite while AAAA stays live!
+        engine.setLatestNetworkReportForTest(
+            new NetworkInspector.StartupNetworkReport(
+                "::1", "10.3.200.43", null, "Test Router", "LOCAL", "Local",
+                "::1", "23.138.36.252", "NAT", "PUBLIC", false, okV6, failV4));
+        engine.syncAllSitesDnsAndCerts();
+        assertEquals("::1", dns.getRecord("Z_WTF", "kiln.selfhost.wtf", "AAAA"));
+        assertNull(
+            "Stale IPv4 A record must be removed when host returns to IPv6-only",
+            dns.getRecord("Z_WTF", "kiln.selfhost.wtf", "A"));
+        assertNull(db.findRegistration("kiln", "selfhost.wtf").orElseThrow().currentIpv4());
+
+        // 3. Symmetrically: transition from IPv6-only -> IPv4-only:
+        //    Stale IPv6 AAAA record MUST be deleted while A=127.0.0.1 is published!
+        engine.setLatestNetworkReportForTest(
+            new NetworkInspector.StartupNetworkReport(
+                "::1", "127.0.0.1", null, "Test Router", "LOCAL", "Local",
+                "::1", "127.0.0.1", "PUBLIC", "NONE", false, failV6, okV4));
+        engine.syncAllSitesDnsAndCerts();
+        assertNull(
+            "Stale IPv6 AAAA record must be removed when host becomes IPv4-only",
+            dns.getRecord("Z_WTF", "kiln.selfhost.wtf", "AAAA"));
+        assertEquals("127.0.0.1", dns.getRecord("Z_WTF", "kiln.selfhost.wtf", "A"));
       }
     }
   }

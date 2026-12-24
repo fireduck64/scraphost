@@ -62,8 +62,7 @@ public final class IpUtil {
       }
       try {
         InetAddress addr = InetAddress.getByName(s);
-        // Reject IPv4-mapped IPv6 converted back to Inet4Address unless actual IPv6
-        return (addr instanceof Inet6Address) ? Optional.of(addr) : Optional.empty();
+        return Optional.of(addr);
       } catch (Exception e) {
         return Optional.empty();
       }
